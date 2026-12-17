@@ -7,9 +7,9 @@ Official PyTorch implementation of **AMRNet**, an attention-driven deep learning
 ## Repository Structure
 
 ```text
-AMRNet/
+AMR_Net-/
 ├── Datasets/
-│   ├── DIRAMS.txt                           # Direct download links for DRIAMS cohorts
+│   ├── DRIAMS_download_links.txt            # Direct download links for DRIAMS cohorts
 │   ├── card-data.tar.zip                    # CARD ontology reference definitions
 │   ├── card-genomes.txt.gz                  # CARD whole-genome co-occurrence database
 │   └── card_prevalence.txt.gz               # Population-level prevalence statistics
@@ -17,18 +17,15 @@ AMRNet/
 │   └── colab_ontology_interpretability.py   # Attention weight extraction & CARD gene matching
 ├── ontology/
 │   └── 3_card_aro_ontology_lookup.py        # Constructs card_aro_lookup.csv (ARO mapping)
-├── driam_a_processing.py                    # Complete DRIAMS-A pipeline: data prep & AMRNet model
-├── driam_b_preprocessingAndValidation.py    # Multi-center external validation on DRIAMS-B
-├── benchmark_sota_baselines.py              # Comparative benchmark (Weis RF, 1D-CNN) & DeLong tests
+├── train_amrnet_driams_a.py                 # Complete DRIAMS-A pipeline: data prep & AMRNet model
+├── eval_driams_b.py                         # Multi-center external validation on DRIAMS-B
+├── benchmark_sota_baselines.py              # Comparative benchmark (Weis RF, MLP baseline) & DeLong tests
 ├── five_fold_cross_validation.py            # 5-fold stratified cross-validation suite
 ├── card_mass_tolerance_sweep.py             # Mass-tolerance sensitivity sweep (±1 to ±15 Da)
 ├── requirements.txt                         # Python runtime dependencies
 ├── LICENSE
 └── README.md
-
 ```
-
-(The repository structure incorporates the core preprocessing, ontology, and interpretability modules alongside benchmark evaluation scripts).
 
 ---
 
@@ -48,7 +45,6 @@ Due to file size constraints, raw spectra and genomic databases are hosted via p
 ```bash
 kaggle datasets download -d drscarlat/driams
 unzip driams.zip -d ./data/
-
 ```
 
 ---
@@ -57,10 +53,10 @@ unzip driams.zip -d ./data/
 
 AMRNet processes mass spectra across 6,000 bins ($m/z$ 2,000–20,000 Da, 3 Da bin resolution):
 
-* **Input-Level Attention Gate:** A parameter weight vector ($\mathbb{R}^{6000} \to \mathbb{R}^{6000}$) with Sigmoid activation learning per-bin saliency without altering physical $m/z$ coordinates.
-* **Deep Representation Backbone:** Multi-layer perceptron ($1024 \to 256 \to 64$) equipped with Batch Normalization, ReLU activations, and Dropout ($p = 0.3$).
-* **Imbalance Handling:** Inverse class frequency sampling via PyTorch `WeightedRandomSampler`.
-* **Objective & Optimization:** Binary Cross-Entropy with Logits (`BCEWithLogitsLoss`), Adam optimizer ($\text{lr} = 10^{-3}$, weight decay $= 10^{-5}$), and early stopping on validation AUROC.
+- **Input-Level Attention Gate:** A parameter weight vector ($\mathbb{R}^{6000} \to \mathbb{R}^{6000}$) with Sigmoid activation learning per-bin saliency without altering physical $m/z$ coordinates.
+- **Deep Representation Backbone:** Multi-layer perceptron ($1024 \to 256 \to 64$) equipped with Batch Normalization, ReLU activations, and Dropout ($p = 0.3$).
+- **Imbalance Handling:** Inverse class frequency sampling via PyTorch `WeightedRandomSampler` (used in `five_fold_cross_validation.py` and `benchmark_sota_baselines.py`).
+- **Objective & Optimization:** Binary Cross-Entropy with Logits (`BCEWithLogitsLoss`), Adam optimizer ($\text{lr} = 10^{-3}$, weight decay $= 10^{-5}$), and early stopping on validation AUROC.
 
 ---
 
@@ -80,27 +76,27 @@ Evaluated across 5 stratified folds ($\mu \pm \sigma$) on clinical isolates from
 
 ### 2. SOTA Comparative Benchmark & Statistical Significance
 
-Benchmarked against the clinical Random Forest ensemble of Weis et al. (*Nature Medicine* 2022) and a 1D Convolutional Neural Network baseline (*Frontiers in Microbiology* 2024) on identical held-out test partitions. Statistical significance is evaluated via paired DeLong tests:
+Benchmarked against the clinical Random Forest ensemble of Weis et al. (*Nature Medicine* 2022) and a dense MLP baseline (`6000 → 512 → 256 → 128 → 1`, labeled `MSDeepAMR (Repro.)` in `benchmark_sota_baselines.py`) on identical held-out test partitions. Statistical significance is evaluated via paired DeLong tests:
 
-| Cohort | 1D-CNN Baseline | Weis et al. (RF) | **AMRNet (Ours)** | DeLong $p$ (vs. 1D-CNN) | DeLong $p$ (vs. RF) |
+| Cohort | MLP Baseline (`MSDeepAMR Repro.`) | Weis et al. (RF) | **AMRNet (Ours)** | DeLong $p$ (vs. Baseline) | DeLong $p$ (vs. RF) |
 | --- | --- | --- | --- | --- | --- |
 | ***E. coli* / Ciprofloxacin** | 0.623 | 0.785 | **0.828** | $\mathbf{3.55 \times 10^{-15}}$ | $\mathbf{0.0307}$ |
 | ***K. pneumoniae* / Ceftriaxone** | 0.640 | **0.822** | 0.803 | $\mathbf{2.40 \times 10^{-4}}$ | 0.6044 (n.s.) |
 | ***S. aureus* / Oxacillin** | 0.681 | 0.860 | **0.885** | $\mathbf{3.53 \times 10^{-11}}$ | 0.2090 (n.s.) |
 
-*Note:* The performance collapse of 1D-CNN reflects the failure of convolutional translation invariance in mass spectrometry, where shifting coordinates across bins disrupts physical molecular mass identities.
-
 ---
 
 ### 3. Multi-Center External Validation (DRIAMS-B)
 
-Models trained on DRIAMS-A were evaluated without fine-tuning on external spectra from DRIAMS-B:
+Models trained on DRIAMS-A were evaluated on external spectra from DRIAMS-B:
 
 | Cohort | Raw AUROC | Filtered AUROC | Abstention Rate | Generalization Finding |
 | --- | --- | --- | --- | --- |
 | ***E. coli* / Ciprofloxacin** | 0.827 | **0.832** | 3.8% | Direct transferability across clinical centers |
 | ***S. aureus* / Oxacillin** | 0.700 | **0.714** | 3.5% | Stable transfer amidst center acquisition variance |
-| ***K. pneumoniae* / Ceftriaxone** | 0.421 | *Abstained* | — | Flagged by OOD filter due to physical marker absence |
+| ***K. pneumoniae* / Ceftriaxone** | 0.421 | *Abstained* | — | Low transferability due to physical marker absence |
+
+*Note: See `eval_driams_b.py` for the core external evaluation loop.*
 
 ---
 
@@ -115,7 +111,9 @@ Evaluation of theoretical mass matching across tolerance windows ($\pm 1$ to $\p
 | **$\pm$ 5 Da** | 114 | 34 | 113 | 1 / 0 / 0 |
 | **$\pm$ 15 Da** | 340 | 34 | 320 | 3 / 2 / 4 |
 
-Linear positive MALDI-TOF instruments ($m/\Delta m \approx 500\text{--}1000$) exhibit natural peak broadening ($\pm 10\text{--}15$ Da) in the $10\text{--}20$ kDa range. The $\pm 15$ Da window matches physical spectrometer tolerances, uncovering biologically grounded surrogates such as plasmid-borne *qacJ* in resistant *S. aureus* (**Odds Ratio = 5.88**, $p < 10^{-15}$).
+*Note: In `card_mass_tolerance_sweep.py`, cohort salient matches are evaluated across the full combined CARD lookup table. In `interpretability/colab_ontology_interpretability.py`, matching is strictly species-filtered, yielding `0 (0.0%)` resistant-sample matches for K. pneumoniae.*
+
+Linear positive MALDI-TOF instruments ($m/\Delta m \approx 500\text{--}1000$) exhibit natural peak broadening ($\pm 10\text{--}15$ Da) in the $10\text{--}20$ kDa range. The $\pm 15$ Da window matches physical spectrometer tolerances, uncovering biologically grounded surrogates such as plasmid-borne *qacJ* in resistant *S. aureus*.
 
 ---
 
@@ -125,10 +123,9 @@ Linear positive MALDI-TOF instruments ($m/\Delta m \approx 500\text{--}1000$) ex
 git clone https://github.com/Rajat-Dwivedi63/AMR_Net-.git
 cd AMR_Net-
 pip install -r requirements.txt
-
 ```
 
-> **Google Colab Users:** All required dependencies (`torch`, `scikit-learn`, `numpy`, `pandas`, `scipy`) are pre-installed in the Colab runtime environment.
+> **Google Colab Users:** All required dependencies (`torch`, `scikit-learn`, `numpy`, `pandas`, `scipy`) are pre-installed in the Colab runtime environment. Scripts currently reference `/content/drive/MyDrive/...` paths—update these constants at the top of each script if running locally.
 
 ---
 
@@ -136,11 +133,10 @@ pip install -r requirements.txt
 
 ### 1. Build CARD Reference Table
 
-Constructs the theoretical molecular weight lookup table:
+Constructs the theoretical molecular weight lookup table (`card_aro_lookup.csv`):
 
 ```bash
 python ontology/3_card_aro_ontology_lookup.py
-
 ```
 
 ### 2. Run Main AMRNet Training & Internal Test Evaluation
@@ -148,8 +144,7 @@ python ontology/3_card_aro_ontology_lookup.py
 Processes DRIAMS-A spectra, trains AMRNet with early stopping, and logs test metrics:
 
 ```bash
-python driam_a_processing.py
-
+python train_amrnet_driams_a.py
 ```
 
 ### 3. Run 5-Fold Stratified Cross-Validation Suite
@@ -158,25 +153,22 @@ Generates fold metrics and outputs mean $\pm$ standard deviation scores:
 
 ```bash
 python five_fold_cross_validation.py
-
 ```
 
 ### 4. Benchmark Competing SOTA Models & Statistical Significance
 
-Trains Weis et al. Random Forest and 1D-CNN baselines, running paired DeLong tests:
+Trains Weis et al. Random Forest and the `MSDeepAMR (Repro.)` MLP baseline, running paired DeLong tests:
 
 ```bash
 python benchmark_sota_baselines.py
-
 ```
 
 ### 5. Multi-Center External Validation (DRIAMS-B)
 
-Evaluates trained models on external clinical spectra with uncertainty abstention filtering:
+Evaluates trained models on external clinical spectra:
 
 ```bash
-python driam_b_preprocessingAndValidation.py
-
+python eval_driams_b.py
 ```
 
 ### 6. Biological Saliency & Mass-Tolerance Analysis
@@ -186,7 +178,6 @@ Extracts input attention saliency profiles and evaluates resolution bounds:
 ```bash
 python card_mass_tolerance_sweep.py
 python interpretability/colab_ontology_interpretability.py
-
 ```
 
 ---
@@ -201,9 +192,8 @@ python interpretability/colab_ontology_interpretability.py
   year={2026},
   note={Under Review}
 }
-
 ```
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details. Datasets are subject to their respective institutional biobank licenses (DRIAMS, CARD).
+This project's source code is licensed under the MIT License — see the [LICENSE](./LICENSE) file for details. Third-party datasets are subject to their respective institutional licenses (DRIAMS, CARD; note that commercial use of CARD data requires permission from McMaster University).
