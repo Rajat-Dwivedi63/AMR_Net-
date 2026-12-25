@@ -1,40 +1,87 @@
-# =============================================================================
-# benchmark_sota_baselines.py
-#
-# Comparative Benchmarking & Paired DeLong Statistical Significance Suite
-# Models Evaluated:
-#   1. Weis et al. (Random Forest Ensemble)
-#   2. MSDeepAMR (Fully Connected Deep Neural Network Baseline)
-#   3. AMRNet (Attention-Augmented Architecture - Proposed)
-# =============================================================================
+# ================================================================
+# AMRNet — Comparative Benchmarking
+# Random Forest vs MSDeepAMR Adaptation vs AMRNet
+# ================================================================
 
 import os
 import gc
+import random
 import numpy as np
 import pandas as pd
-from scipy import stats
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import roc_auc_score, average_precision_score, f1_score, accuracy_score
 
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
 
-# Optional Colab mount
-try:
-    from google.colab import drive
-    drive.mount('/content/drive')
-except ImportError:
-    pass
+from torch.utils.data import (
+    Dataset,
+    DataLoader,
+    WeightedRandomSampler
+)
+
+from sklearn.ensemble import RandomForestClassifier
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    f1_score,
+    accuracy_score,
+    precision_score,
+    recall_score
+)
+
+from scipy import stats
+
+# ================================================================
+# 1. Mount Google Drive
+# ================================================================
+
+from google.colab import drive
+
+drive.mount('/content/drive')
+
+# ================================================================
+# 2. Configuration
+# ================================================================
 
 SEED = 42
-torch.manual_seed(SEED)
-np.random.seed(SEED)
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f"Using compute device: {DEVICE}")
 
-DATA_DIR = '/content/drive/MyDrive/tl_maldi_amr_processed'
-OUTPUT_CSV = os.path.join(DATA_DIR, 'sota_benchmark_delong_results.csv')
+ROOT = '/content/drive/MyDrive/TL-MALDI-AMR'
+
+DATA_DIR = os.path.join(ROOT, 'processed_v2')
+
+OUTPUT_DIR = os.path.join(
+    ROOT,
+    'benchmark_results_v3'
+)
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+DEVICE = torch.device(
+    'cuda' if torch.cuda.is_available() else 'cpu'
+)
+
+print("Using device:", DEVICE)
+
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0))
+
+
+def set_seed(seed=42):
+
+    random.seed(seed)
+    np.random.seed(seed)
+
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+set_seed(SEED)
+
 
 PAIRS = [
     ('Escherichia_coli', 'Ciprofloxacin'),
@@ -42,287 +89,1233 @@ PAIRS = [
     ('Staphylococcus_aureus', 'Oxacillin')
 ]
 
+# Shared neural-network benchmarking configuration
 
-# =============================================================================
-# 1. Dataset Class & Sampler
-# =============================================================================
+EPOCHS = 60
+BATCH_SIZE = 32
+LEARNING_RATE = 1e-3
+WEIGHT_DECAY = 1e-5
+PATIENCE = 15
+
+# ================================================================
+# 3. Dataset Class
+# ================================================================
+
 class SpectraDataset(Dataset):
+
     def __init__(self, X, y):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        self.y = torch.tensor(y, dtype=torch.float32)
+
+        self.X = torch.tensor(
+            X,
+            dtype=torch.float32
+        )
+
+        self.y = torch.tensor(
+            y,
+            dtype=torch.float32
+        )
 
     def __len__(self):
+
         return len(self.y)
 
     def __getitem__(self, idx):
+
         return self.X[idx], self.y[idx]
 
 
+# ================================================================
+# 4. Weighted Random Sampler
+# ================================================================
+
 def get_weighted_sampler(y):
-    class_counts = np.bincount(y.astype(int))
-    class_weights = 1.0 / np.maximum(class_counts, 1)
-    sample_weights = class_weights[y.astype(int)]
-    return torch.utils.data.WeightedRandomSampler(
-        weights=torch.tensor(sample_weights, dtype=torch.float32),
+
+    y = np.asarray(y).astype(int)
+
+    class_counts = np.bincount(
+        y,
+        minlength=2
+    )
+
+    class_weights = 1.0 / np.maximum(
+        class_counts,
+        1
+    )
+
+    sample_weights = class_weights[y]
+
+    sampler = WeightedRandomSampler(
+        weights=torch.tensor(
+            sample_weights,
+            dtype=torch.double
+        ),
         num_samples=len(sample_weights),
         replacement=True
     )
 
+    return sampler
 
-# =============================================================================
-# 2. Model Architectures
-# =============================================================================
+
+# ================================================================
+# 5. MSDeepAMR — 1D CNN Adaptation
+# Reference: López-Cortés et al. (2024)
+# DOI: 10.3389/fmicb.2024.1361795
+# ================================================================
+
 class MSDeepAMR(nn.Module):
-    """
-    Official fully connected deep neural network architecture from
-    López-Cortés et al. (Frontiers in Microbiology, 2024).
-    """
+
     def __init__(self, input_dim=6000):
+
         super().__init__()
-        self.network = nn.Sequential(
-            nn.Linear(input_dim, 512),
+
+        # Convolution Block 1
+
+        self.conv1 = nn.Sequential(
+
+            nn.Conv1d(
+                in_channels=1,
+                out_channels=64,
+                kernel_size=17,
+                padding=8
+            ),
+
+            nn.BatchNorm1d(64),
+
             nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(512, 256),
+
+            nn.AvgPool1d(kernel_size=2)
+        )
+
+        # Convolution Block 2
+
+        self.conv2 = nn.Sequential(
+
+            nn.Conv1d(
+                in_channels=64,
+                out_channels=128,
+                kernel_size=9,
+                padding=4
+            ),
+
+            nn.BatchNorm1d(128),
+
             nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, 128),
+
+            nn.AvgPool1d(kernel_size=2)
+        )
+
+        # Convolution Block 3
+
+        self.conv3 = nn.Sequential(
+
+            nn.Conv1d(
+                in_channels=128,
+                out_channels=256,
+                kernel_size=5,
+                padding=2
+            ),
+
+            nn.BatchNorm1d(256),
+
             nn.ReLU(),
-            nn.Linear(128, 1)
+
+            nn.AvgPool1d(kernel_size=2)
+        )
+
+        # Convolution Block 4
+
+        self.conv4 = nn.Sequential(
+
+            nn.Conv1d(
+                in_channels=256,
+                out_channels=256,
+                kernel_size=5,
+                padding=2
+            ),
+
+            nn.BatchNorm1d(256),
+
+            nn.ReLU(),
+
+            nn.AvgPool1d(kernel_size=2)
+        )
+
+        # Four pooling layers
+
+        final_length = input_dim // 16
+
+        self.flatten = nn.Flatten()
+
+        # Fully Connected Classification Layers
+
+        self.classifier = nn.Sequential(
+
+            nn.Dropout(0.65),
+
+            nn.Linear(
+                256 * final_length,
+                256
+            ),
+
+            nn.ReLU(),
+
+            nn.Linear(256, 64),
+
+            nn.ReLU(),
+
+            nn.Linear(64, 64),
+
+            nn.ReLU(),
+
+            nn.Linear(64, 1)
         )
 
     def forward(self, x):
-        return self.network(x).squeeze(-1)
 
+        # [Batch, 6000] -> [Batch, 1, 6000]
+
+        x = x.unsqueeze(1)
+
+        x = self.conv1(x)
+        x = self.conv2(x)
+        x = self.conv3(x)
+        x = self.conv4(x)
+
+        x = self.flatten(x)
+
+        logits = self.classifier(x)
+
+        return logits.squeeze(-1)
+
+
+# ================================================================
+# 6. AMRNet — Proposed Attention-Based Architecture
+# ================================================================
 
 class AMRNet(nn.Module):
-    """
-    Proposed Attention-Augmented Architecture:
-    Input attention gating preserving discrete coordinate positions,
-    followed by a deep representation backbone.
-    """
-    def __init__(self, input_dim=6000, hidden_dims=(1024, 256, 64), dropout=0.3):
+
+    def __init__(
+        self,
+        input_dim=6000,
+        hidden_dims=(1024, 256, 64),
+        dropout=0.3
+    ):
+
         super().__init__()
+
+        # Input-dependent attention gate
+
         self.attention = nn.Sequential(
-            nn.Linear(input_dim, input_dim),
+
+            nn.Linear(
+                input_dim,
+                input_dim
+            ),
+
             nn.Sigmoid()
         )
-        layers, prev_dim = [], input_dim
-        for h in hidden_dims:
+
+        layers = []
+
+        previous_dim = input_dim
+
+        for hidden_dim in hidden_dims:
+
             layers.extend([
-                nn.Linear(prev_dim, h),
-                nn.BatchNorm1d(h),
+
+                nn.Linear(
+                    previous_dim,
+                    hidden_dim
+                ),
+
+                nn.BatchNorm1d(hidden_dim),
+
                 nn.ReLU(),
+
                 nn.Dropout(dropout)
+
             ])
-            prev_dim = h
-        self.backbone = nn.Sequential(*layers)
-        self.classifier = nn.Linear(prev_dim, 1)
 
-    def forward(self, x):
-        attn_weights = self.attention(x)
-        features = self.backbone(x * attn_weights)
-        return self.classifier(features).squeeze(-1)
+            previous_dim = hidden_dim
+
+        self.backbone = nn.Sequential(
+            *layers
+        )
+
+        self.classifier = nn.Linear(
+            previous_dim,
+            1
+        )
+
+    def forward(self, x, return_attention=False):
+
+        attention_weights = self.attention(x)
+
+        weighted_input = x * attention_weights
+
+        features = self.backbone(weighted_input)
+
+        logits = self.classifier(
+            features
+        ).squeeze(-1)
+
+        if return_attention:
+
+            return logits, attention_weights
+
+        return logits
 
 
-# =============================================================================
-# 3. Training & Prediction Routines
-# =============================================================================
-def train_neural_model(model, X_train, y_train, X_val, y_val, epochs=60, batch_size=32, lr=1e-3, patience=15):
-    sampler = get_weighted_sampler(y_train)
-    train_loader = DataLoader(SpectraDataset(X_train, y_train), batch_size=batch_size, sampler=sampler)
-    val_loader = DataLoader(SpectraDataset(X_val, y_val), batch_size=batch_size, shuffle=False)
+# ================================================================
+# 7. Count Trainable Parameters
+# ================================================================
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
+def count_parameters(model):
+
+    return sum(
+        p.numel()
+        for p in model.parameters()
+        if p.requires_grad
+    )
+
+
+# ================================================================
+# 8. Neural Network Prediction
+# ================================================================
+
+def predict_proba_nn(model, X, batch_size=64):
+
+    model.eval()
+
+    dataset = SpectraDataset(
+        X,
+        np.zeros(len(X))
+    )
+
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False
+    )
+
+    probabilities = []
+
+    with torch.no_grad():
+
+        for xb, _ in loader:
+
+            xb = xb.to(DEVICE)
+
+            logits = model(xb)
+
+            probs = torch.sigmoid(logits)
+
+            probabilities.append(
+                probs.cpu().numpy().reshape(-1)
+            )
+
+    return np.concatenate(probabilities)
+
+
+# ================================================================
+# 9. Neural Network Training
+# ================================================================
+
+def train_neural_model(
+    model,
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    model_name,
+    epochs=EPOCHS,
+    batch_size=BATCH_SIZE,
+    lr=LEARNING_RATE,
+    patience=PATIENCE
+):
+
+    sampler = get_weighted_sampler(
+        y_train
+    )
+
+    train_dataset = SpectraDataset(
+        X_train,
+        y_train
+    )
+
+    train_loader = DataLoader(
+
+        train_dataset,
+
+        batch_size=batch_size,
+
+        sampler=sampler,
+
+        drop_last=(
+            len(train_dataset) % batch_size == 1
+        )
+    )
+
     criterion = nn.BCEWithLogitsLoss()
 
-    best_auroc = 0.0
+    optimizer = torch.optim.Adam(
+
+        model.parameters(),
+
+        lr=lr,
+
+        weight_decay=WEIGHT_DECAY
+    )
+
+    best_auroc = -np.inf
+
     best_state = None
-    no_improve = 0
+
+    best_epoch = 0
+
+    no_improvement = 0
+
+    history = []
 
     for epoch in range(epochs):
+
         model.train()
+
+        running_loss = 0.0
+
+        total_samples = 0
+
         for xb, yb in train_loader:
-            xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+
+            xb = xb.to(DEVICE)
+            yb = yb.to(DEVICE)
+
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
+
+            logits = model(xb)
+
+            loss = criterion(
+                logits,
+                yb
+            )
+
             loss.backward()
+
             optimizer.step()
 
-        model.eval()
-        val_probs, val_true = [], []
-        with torch.no_grad():
-            for xb, yb in val_loader:
-                val_probs.extend(torch.sigmoid(model(xb.to(DEVICE))).cpu().numpy())
-                val_true.extend(yb.numpy())
+            running_loss += (
+                loss.item() * len(xb)
+            )
 
-        val_auroc = roc_auc_score(val_true, val_probs)
+            total_samples += len(xb)
+
+        train_loss = running_loss / total_samples
+
+        # Validation
+
+        val_probs = predict_proba_nn(
+            model,
+            X_val
+        )
+
+        val_auroc = roc_auc_score(
+            y_val,
+            val_probs
+        )
+
+        val_ap = average_precision_score(
+            y_val,
+            val_probs
+        )
+
+        history.append({
+
+            'Epoch': epoch + 1,
+
+            'Training_Loss': train_loss,
+
+            'Validation_AUROC': val_auroc,
+
+            'Validation_AP': val_ap
+        })
+
+        print(
+            f"{model_name} | "
+            f"Epoch {epoch+1:02d}/{epochs} | "
+            f"Loss: {train_loss:.4f} | "
+            f"Val AUROC: {val_auroc:.4f} | "
+            f"Val AP: {val_ap:.4f}"
+        )
+
+        # Save independent copy of best checkpoint
+
         if val_auroc > best_auroc:
+
             best_auroc = val_auroc
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            no_improve = 0
+
+            best_epoch = epoch + 1
+
+            best_state = {
+
+                key: value.detach().cpu().clone()
+
+                for key, value
+                in model.state_dict().items()
+            }
+
+            no_improvement = 0
+
         else:
-            no_improve += 1
-            if no_improve >= patience:
+
+            no_improvement += 1
+
+            if no_improvement >= patience:
+
+                print(
+                    f"Early stopping at epoch "
+                    f"{epoch+1}"
+                )
+
                 break
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
-    return model
+    if best_state is None:
+
+        raise RuntimeError(
+            "No valid model checkpoint obtained."
+        )
+
+    model.load_state_dict(best_state)
+
+    print(
+        f"\nBest epoch: {best_epoch}"
+    )
+
+    print(
+        f"Best validation AUROC: "
+        f"{best_auroc:.4f}\n"
+    )
+
+    return model, pd.DataFrame(history)
 
 
-def predict_proba_nn(model, X_test):
-    model.eval()
-    loader = DataLoader(SpectraDataset(X_test, np.zeros(len(X_test))), batch_size=64, shuffle=False)
-    probs = []
-    with torch.no_grad():
-        for xb, _ in loader:
-            probs.extend(torch.sigmoid(model(xb.to(DEVICE))).cpu().numpy())
-    return np.array(probs)
+# ================================================================
+# 10. Evaluation Metrics
+# ================================================================
+
+def calculate_metrics(y_true, probabilities):
+
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    return {
+
+        'AUROC': roc_auc_score(
+            y_true,
+            probabilities
+        ),
+
+        'Average_Precision': average_precision_score(
+            y_true,
+            probabilities
+        ),
+
+        'F1': f1_score(
+            y_true,
+            predictions,
+            zero_division=0
+        ),
+
+        'Accuracy': accuracy_score(
+            y_true,
+            predictions
+        ),
+
+        'Precision': precision_score(
+            y_true,
+            predictions,
+            zero_division=0
+        ),
+
+        'Recall': recall_score(
+            y_true,
+            predictions,
+            zero_division=0
+        )
+    }
 
 
-# =============================================================================
-# 4. Paired DeLong Test Implementation
-# =============================================================================
-def delong_roc_variance(ground_truth, predictions):
-    """
-    Computes structural midranks and asymptotic covariance matrix for AUC
-    following DeLong et al. (Biometrics, 1988).
-    """
-    ground_truth = np.asarray(ground_truth)
-    predictions = [np.asarray(p) for p in predictions]
+# ================================================================
+# 11. Paired DeLong Statistical Test
+# ================================================================
+
+def delong_roc_variance(
+    ground_truth,
+    predictions
+):
+
+    ground_truth = np.asarray(
+        ground_truth
+    )
+
+    predictions = [
+        np.asarray(p)
+        for p in predictions
+    ]
+
     k = len(predictions)
 
-    pos_mask = (ground_truth == 1)
-    neg_mask = (ground_truth == 0)
-    m = np.sum(pos_mask)
-    n = np.sum(neg_mask)
+    positive_mask = ground_truth == 1
+
+    negative_mask = ground_truth == 0
+
+    m = int(positive_mask.sum())
+
+    n = int(negative_mask.sum())
+
+    if m < 2 or n < 2:
+
+        raise ValueError(
+            "DeLong test requires at least "
+            "two observations of each class."
+        )
 
     v10 = np.empty((m, k))
+
     v01 = np.empty((n, k))
+
     aucs = np.empty(k)
 
     for r in range(k):
-        pos_scores = predictions[r][pos_mask]
-        neg_scores = predictions[r][neg_mask]
 
-        # Indicator matrix with midranks for ties
-        diff = pos_scores[:, None] - neg_scores[None, :]
-        psi = np.where(diff > 0, 1.0, np.where(diff == 0, 0.5, 0.0))
+        positive_scores = predictions[r][
+            positive_mask
+        ]
 
-        v10[:, r] = np.mean(psi, axis=1)
-        v01[:, r] = 1.0 - np.mean(psi, axis=0)
-        aucs[r] = np.mean(v10[:, r])
+        negative_scores = predictions[r][
+            negative_mask
+        ]
 
-    # Sample covariance matrices
-    s10 = np.cov(v10, rowvar=False) if m > 1 else np.zeros((k, k))
-    s01 = np.cov(v01, rowvar=False) if n > 1 else np.zeros((k, k))
+        difference = (
 
-    s10 = np.atleast_2d(s10)
-    s01 = np.atleast_2d(s01)
+            positive_scores[:, None]
 
-    sigma = (s10 / m) + (s01 / n)
-    return aucs, sigma
+            - negative_scores[None, :]
+        )
+
+        psi = np.where(
+
+            difference > 0,
+
+            1.0,
+
+            np.where(
+                difference == 0,
+                0.5,
+                0.0
+            )
+        )
+
+        v10[:, r] = np.mean(
+            psi,
+            axis=1
+        )
+
+        v01[:, r] = np.mean(
+            psi,
+            axis=0
+        )
+
+        aucs[r] = np.mean(
+            v10[:, r]
+        )
+
+    s10 = np.atleast_2d(
+        np.cov(v10, rowvar=False)
+    )
+
+    s01 = np.atleast_2d(
+        np.cov(v01, rowvar=False)
+    )
+
+    covariance = (
+
+        s10 / m
+
+        + s01 / n
+    )
+
+    return aucs, covariance
 
 
-def paired_delong_test(ground_truth, pred_a, pred_b):
-    """
-    Performs two-tailed paired DeLong test between model A and model B.
-    Returns: auc_a, auc_b, z_score, p_value
-    """
-    aucs, sigma = delong_roc_variance(ground_truth, [pred_a, pred_b])
-    diff = aucs[0] - aucs[1]
-    var_diff = sigma[0, 0] + sigma[1, 1] - 2.0 * sigma[0, 1]
+def paired_delong_test(
+    ground_truth,
+    pred_a,
+    pred_b
+):
 
-    if var_diff <= 0:
-        return aucs[0], aucs[1], 0.0, 1.0
+    aucs, covariance = delong_roc_variance(
 
-    z_score = diff / np.sqrt(var_diff)
-    p_value = 2.0 * stats.norm.sf(np.abs(z_score))
-    return aucs[0], aucs[1], z_score, p_value
+        ground_truth,
+
+        [pred_a, pred_b]
+    )
+
+    difference = aucs[0] - aucs[1]
+
+    variance_difference = (
+
+        covariance[0, 0]
+
+        + covariance[1, 1]
+
+        - 2.0 * covariance[0, 1]
+    )
+
+    if variance_difference <= 0:
+
+        return np.nan, np.nan
+
+    z_score = difference / np.sqrt(
+        variance_difference
+    )
+
+    p_value = 2.0 * stats.norm.sf(
+        abs(z_score)
+    )
+
+    return z_score, p_value
 
 
-# =============================================================================
-# 5. Benchmark Execution Loop
-# =============================================================================
+# ================================================================
+# 12. Dataset Validation
+# ================================================================
+
+def validate_dataset(X, y, split_name):
+
+    if X.ndim != 2 or X.shape[1] != 6000:
+
+        raise ValueError(
+
+            f"{split_name}: Expected 6000 features, "
+            f"received {X.shape}"
+        )
+
+    if len(X) != len(y):
+
+        raise ValueError(
+            f"{split_name}: X and y length mismatch."
+        )
+
+    if not np.isfinite(X).all():
+
+        raise ValueError(
+            f"{split_name}: NaN or Inf detected."
+        )
+
+    if set(np.unique(y)) != {0, 1}:
+
+        raise ValueError(
+            f"{split_name}: Invalid or missing classes."
+        )
+
+
+# ================================================================
+# 13. Benchmark Execution
+# ================================================================
+
 benchmark_rows = []
 
-for sp, ab in PAIRS:
-    tag = f"{sp}_{ab}"
-    npz_file = os.path.join(DATA_DIR, f"{tag}.npz")
+detailed_rows = []
 
-    if not os.path.exists(npz_file):
-        print(f"Skipping {tag}: processed file {npz_file} not found.")
-        continue
+for species, antibiotic in PAIRS:
 
-    print(f"\n{'='*75}")
-    print(f"Benchmarking Cohort: {sp.replace('_', ' ')} / {ab}")
-    print(f"{'='*75}")
+    tag = f"{species}_{antibiotic}"
 
-    data = np.load(npz_file)
-    X_train, y_train = data['X_train'], data['y_train']
-    X_val, y_val = data['X_val'], data['y_val']
-    X_test, y_test = data['X_test'], data['y_test']
+    npz_path = os.path.join(
 
-    input_dim = X_train.shape[1]
+        DATA_DIR,
 
-    # --- Baseline 1: Weis et al. (Random Forest) ---
-    print("Training Weis et al. Random Forest...")
-    rf = RandomForestClassifier(n_estimators=100, class_weight='balanced', random_state=SEED, n_jobs=-1)
-    rf.fit(X_train, y_train)
-    p_rf = rf.predict_proba(X_test)[:, 1]
-    auc_rf = roc_auc_score(y_test, p_rf)
+        f"{tag}.npz"
+    )
 
-    # --- Baseline 2: MSDeepAMR (Dense Architecture) ---
-    print("Training MSDeepAMR Baseline (López-Cortés et al.)...")
-    msdeep = MSDeepAMR(input_dim=input_dim).to(DEVICE)
-    msdeep = train_neural_model(msdeep, X_train, y_train, X_val, y_val, epochs=60, batch_size=32, lr=1e-3)
-    p_msdeep = predict_proba_nn(msdeep, X_test)
-    auc_msdeep = roc_auc_score(y_test, p_msdeep)
+    print("\n" + "=" * 80)
 
-    # --- Model: AMRNet (Attention Gate - Proposed) ---
-    print("Training AMRNet (Proposed Architecture)...")
-    amrnet = AMRNet(input_dim=input_dim).to(DEVICE)
-    amrnet = train_neural_model(amrnet, X_train, y_train, X_val, y_val, epochs=60, batch_size=32, lr=1e-3)
-    p_amrnet = predict_proba_nn(amrnet, X_test)
-    auc_amrnet = roc_auc_score(y_test, p_amrnet)
+    print(
+        f"BENCHMARKING: "
+        f"{species.replace('_', ' ')} / "
+        f"{antibiotic}"
+    )
 
-    # --- Paired DeLong Statistical Tests ---
-    _, _, z_vs_rf, p_vs_rf = paired_delong_test(y_test, p_amrnet, p_rf)
-    _, _, z_vs_msdeep, p_vs_msdeep = paired_delong_test(y_test, p_amrnet, p_msdeep)
+    print("=" * 80)
 
-    cohort_label = f"{sp.replace('_', ' ')} / {ab}"
-    print(f"Results for {cohort_label}:")
-    print(f"  Random Forest AUROC : {auc_rf:.4f}")
-    print(f"  MSDeepAMR     AUROC : {auc_msdeep:.4f}")
-    print(f"  AMRNet (Ours) AUROC : {auc_amrnet:.4f}")
-    print(f"  DeLong Test vs RF   : z = {z_vs_rf:.2f}, p = {p_vs_rf:.4e}")
-    print(f"  DeLong Test vs MSDeep: z = {z_vs_msdeep:.2f}, p = {p_vs_msdeep:.4e}")
+    if not os.path.exists(npz_path):
+
+        raise FileNotFoundError(
+
+            f"Dataset missing: {npz_path}"
+        )
+
+    # Load identical partitions for all models
+
+    with np.load(npz_path) as data:
+
+        X_train = data['X_train'].astype(
+            np.float32
+        )
+
+        X_val = data['X_val'].astype(
+            np.float32
+        )
+
+        X_test = data['X_test'].astype(
+            np.float32
+        )
+
+        y_train = data['y_train'].reshape(-1)
+
+        y_val = data['y_val'].reshape(-1)
+
+        y_test = data['y_test'].reshape(-1)
+
+    validate_dataset(
+        X_train,
+        y_train,
+        "Train"
+    )
+
+    validate_dataset(
+        X_val,
+        y_val,
+        "Validation"
+    )
+
+    validate_dataset(
+        X_test,
+        y_test,
+        "Test"
+    )
+
+    print("Training samples:", len(y_train))
+
+    print("Validation samples:", len(y_val))
+
+    print("Testing samples:", len(y_test))
+
+    print("Input features:", X_train.shape[1])
+
+    print("Test resistant:", int(y_test.sum()))
+
+    print(
+        "Test susceptible:",
+        int((y_test == 0).sum())
+    )
+
+    predictions = {}
+
+    # ============================================================
+    # Model 1: Random Forest
+    # ============================================================
+
+    print("\nTraining Random Forest...")
+
+    set_seed(SEED)
+
+    rf = RandomForestClassifier(
+
+        n_estimators=100,
+
+        class_weight='balanced',
+
+        random_state=SEED,
+
+        n_jobs=-1
+    )
+
+    rf.fit(
+        X_train,
+        y_train
+    )
+
+    predictions['RandomForest'] = (
+
+        rf.predict_proba(X_test)[:, 1]
+    )
+
+    rf_metrics = calculate_metrics(
+
+        y_test,
+
+        predictions['RandomForest']
+    )
+
+    print("\nRandom Forest Results:")
+
+    for key, value in rf_metrics.items():
+
+        print(f"{key}: {value:.4f}")
+
+    del rf
+
+    gc.collect()
+
+    # ============================================================
+    # Model 2 and 3: MSDeepAMR and AMRNet
+    # ============================================================
+
+    neural_models = [
+
+        ('MSDeepAMR_Adapted', MSDeepAMR),
+
+        ('AMRNet', AMRNet)
+    ]
+
+    for model_name, model_class in neural_models:
+
+        print("\n" + "-" * 70)
+
+        print(f"Training {model_name}")
+
+        print("-" * 70)
+
+        set_seed(SEED)
+
+        model = model_class(
+
+            input_dim=X_train.shape[1]
+
+        ).to(DEVICE)
+
+        print(
+            f"Trainable parameters: "
+            f"{count_parameters(model):,}"
+        )
+
+        model, history = train_neural_model(
+
+            model=model,
+
+            X_train=X_train,
+
+            y_train=y_train,
+
+            X_val=X_val,
+
+            y_val=y_val,
+
+            model_name=model_name
+        )
+
+        # Evaluate held-out test partition
+
+        probabilities = predict_proba_nn(
+
+            model,
+
+            X_test
+        )
+
+        predictions[model_name] = probabilities
+
+        metrics = calculate_metrics(
+
+            y_test,
+
+            probabilities
+        )
+
+        print(f"\n{model_name} Test Results:")
+
+        for key, value in metrics.items():
+
+            print(f"{key}: {value:.4f}")
+
+        # Save training history
+
+        history.to_csv(
+
+            os.path.join(
+
+                OUTPUT_DIR,
+
+                f"{tag}_{model_name}_history.csv"
+            ),
+
+            index=False
+        )
+
+        # Release GPU memory
+
+        del model
+
+        gc.collect()
+
+        if torch.cuda.is_available():
+
+            torch.cuda.empty_cache()
+
+    # ============================================================
+    # Store Detailed Results
+    # ============================================================
+
+    for model_name, probs in predictions.items():
+
+        metrics = calculate_metrics(
+
+            y_test,
+
+            probs
+        )
+
+        detailed_rows.append({
+
+            'Species': species.replace('_', ' '),
+
+            'Antibiotic': antibiotic,
+
+            'Model': model_name,
+
+            'Test_Samples': len(y_test),
+
+            'Resistant': int(y_test.sum()),
+
+            'Susceptible': int(
+                (y_test == 0).sum()
+            ),
+
+            **metrics
+        })
+
+    # ============================================================
+    # Paired DeLong Tests
+    # ============================================================
+
+    z_rf, p_rf = paired_delong_test(
+
+        y_test,
+
+        predictions['AMRNet'],
+
+        predictions['RandomForest']
+    )
+
+    z_msdeep, p_msdeep = paired_delong_test(
+
+        y_test,
+
+        predictions['AMRNet'],
+
+        predictions['MSDeepAMR_Adapted']
+    )
+
+    auc_rf = roc_auc_score(
+
+        y_test,
+
+        predictions['RandomForest']
+    )
+
+    auc_msdeep = roc_auc_score(
+
+        y_test,
+
+        predictions['MSDeepAMR_Adapted']
+    )
+
+    auc_amrnet = roc_auc_score(
+
+        y_test,
+
+        predictions['AMRNet']
+    )
+
+    # ============================================================
+    # Print Comparison
+    # ============================================================
+
+    print("\n" + "=" * 80)
+
+    print("FINAL COHORT COMPARISON")
+
+    print("=" * 80)
+
+    print(
+        f"Random Forest AUROC: "
+        f"{auc_rf:.4f}"
+    )
+
+    print(
+        f"MSDeepAMR Adapted AUROC: "
+        f"{auc_msdeep:.4f}"
+    )
+
+    print(
+        f"AMRNet AUROC: "
+        f"{auc_amrnet:.4f}"
+    )
+
+    print(
+        f"\nDeLong AMRNet vs RF: "
+        f"z={z_rf:.4f}, p={p_rf:.6e}"
+    )
+
+    print(
+        f"DeLong AMRNet vs MSDeepAMR: "
+        f"z={z_msdeep:.4f}, p={p_msdeep:.6e}"
+    )
+
+    # ============================================================
+    # Save Comparison Row
+    # ============================================================
 
     benchmark_rows.append({
-        'Species / Antibiotic': cohort_label,
-        'Weis et al. (RF)': round(auc_rf, 4),
-        'MSDeepAMR (Repro.)': round(auc_msdeep, 4),
-        'AMRNet (Ours)': round(auc_amrnet, 4),
-        'DeLong p (vs. RF)': f"{p_vs_rf:.4f}" if p_vs_rf >= 1e-4 else f"{p_vs_rf:.2e}",
-        'DeLong p (vs. MSDeep)': f"{p_vs_msdeep:.4f}" if p_vs_msdeep >= 1e-4 else f"{p_vs_msdeep:.2e}"
+
+        'Species': species.replace('_', ' '),
+
+        'Antibiotic': antibiotic,
+
+        'RandomForest_AUROC': auc_rf,
+
+        'MSDeepAMR_Adapted_AUROC': auc_msdeep,
+
+        'AMRNet_AUROC': auc_amrnet,
+
+        'Delta_AUROC_vs_RF': (
+            auc_amrnet - auc_rf
+        ),
+
+        'Delta_AUROC_vs_MSDeepAMR': (
+            auc_amrnet - auc_msdeep
+        ),
+
+        'DeLong_Z_vs_RF': z_rf,
+
+        'DeLong_P_vs_RF': p_rf,
+
+        'DeLong_Z_vs_MSDeepAMR': z_msdeep,
+
+        'DeLong_P_vs_MSDeepAMR': p_msdeep
     })
 
-    # Free memory
-    del rf, msdeep, amrnet, data
+    # ============================================================
+    # Save Individual Predictions
+    # ============================================================
+
+    prediction_df = pd.DataFrame({
+
+        'Test_Index': np.arange(len(y_test)),
+
+        'True_Label': y_test,
+
+        'RF_Probability': predictions[
+            'RandomForest'
+        ],
+
+        'MSDeepAMR_Probability': predictions[
+            'MSDeepAMR_Adapted'
+        ],
+
+        'AMRNet_Probability': predictions[
+            'AMRNet'
+        ]
+    })
+
+    prediction_df.to_csv(
+
+        os.path.join(
+
+            OUTPUT_DIR,
+
+            f"{tag}_predictions.csv"
+        ),
+
+        index=False
+    )
+
+    # Save progress after each cohort
+
+    pd.DataFrame(benchmark_rows).to_csv(
+
+        os.path.join(
+
+            OUTPUT_DIR,
+
+            'benchmark_summary.csv'
+        ),
+
+        index=False
+    )
+
+    pd.DataFrame(detailed_rows).to_csv(
+
+        os.path.join(
+
+            OUTPUT_DIR,
+
+            'detailed_metrics.csv'
+        ),
+
+        index=False
+    )
+
+    del X_train, X_val, X_test
+
+    del y_train, y_val, y_test
+
+    del predictions
+
     gc.collect()
+
     if torch.cuda.is_available():
+
         torch.cuda.empty_cache()
 
-# =============================================================================
-# 6. Save & Display Final Table
-# =============================================================================
-df_results = pd.DataFrame(benchmark_rows)
-df_results.to_csv(OUTPUT_CSV, index=False)
 
-print("\n" + "=" * 80)
-print("TABLE V: COMPARATIVE SOTA BENCHMARK & PAIRED DELONG SIGNIFICANCE TESTS")
-print("=" * 80)
-print(df_results.to_string(index=False))
-print("=" * 80)
-print(f"Results saved to: {OUTPUT_CSV}\n")
+# ================================================================
+# 14. Final Benchmark Results
+# ================================================================
+
+benchmark_df = pd.DataFrame(
+    benchmark_rows
+)
+
+detailed_df = pd.DataFrame(
+    detailed_rows
+)
+
+print("\n" + "=" * 100)
+
+print(
+    "TABLE V: COMPARATIVE BENCHMARK "
+    "AND PAIRED DELONG TESTS"
+)
+
+print("=" * 100)
+
+print(
+
+    benchmark_df.round(6).to_string(
+        index=False
+    )
+)
+
+print("\n" + "=" * 100)
+
+print("DETAILED PERFORMANCE METRICS")
+
+print("=" * 100)
+
+print(
+
+    detailed_df.round(4).to_string(
+        index=False
+    )
+)
+
+print("\n" + "=" * 100)
+
+print("BENCHMARKING COMPLETED SUCCESSFULLY")
+
+print("Results saved to:", OUTPUT_DIR)
+
+print("=" * 100)
